@@ -71,8 +71,8 @@ Arithmetic (`+ - * /`, `sqrt`, integer powers, `abs`, `sign`, `max`, `min`),
 comparisons, `sum` and `dot_general` (so `@`, `jnp.dot`, `jnp.einsum`), and the
 structural operations (reshape, transpose, broadcast, slicing, `pad`, `where`,
 `concatenate`, `stack`). Any other primitive raises rather than silently
-rounding. The same code lowers inside Pallas kernels (Mosaic GPU on
-NVIDIA, Mosaic on TPU). See
+rounding. The same code lowers inside Pallas kernels (Mosaic GPU on NVIDIA,
+Mosaic on TPU). See
 [the sharp bits](https://nstarman.github.io/dwax/explanation/sharp-bits/) before
 relying on it.
 
