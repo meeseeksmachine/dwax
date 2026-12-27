@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import dwax
 from dwax.eft import (
     fast_two_sum,
     get_two_prod_algorithm,
@@ -13,6 +14,7 @@ from dwax.eft import (
     splitter,
     two_prod,
     two_prod_algorithm,
+    two_prod_fma,
     two_prod_split,
     two_prod_veltkamp,
     two_sum,
@@ -60,7 +62,7 @@ def test_two_prod_square_under_jit(jit):
     # `x * x` is where XLA's FMA contraction broke an early prototype.
     rng = np.random.default_rng(1)
     a = jnp.asarray(rng.uniform(0.5, 2, 2000), jnp.float32)
-    for fn in (two_prod_split, two_prod_veltkamp):
+    for fn in (two_prod_split, two_prod_veltkamp, two_prod_fma):
         p, e = (jax.jit(fn) if jit else fn)(a, a)
         a64 = np.asarray(a, np.float64)
         rel = np.abs(np.float64(p) + np.float64(e) - a64 * a64) / (a64 * a64)
@@ -217,7 +219,7 @@ def test_two_prod_algorithm_switch():
     assert get_two_prod_algorithm() == "split"
     a64 = float(a)
     assert float(p) + float(e) == a64 * a64
-    with pytest.raises(ValueError, match="unknown"), two_prod_algorithm("fma"):  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown"), two_prod_algorithm("dekker"):  # type: ignore[arg-type]
         pass
 
 
@@ -242,3 +244,33 @@ def test_two_prod_algorithm_is_thread_local():
         t.start()
         t.join()
     assert seen == ["split"]
+
+
+def test_two_prod_fma_grad_and_vmap():
+    # Off Triton the error term is two_prod_split's; jvp and vmap go through.
+    a = jnp.asarray([1 / 3, 3.0], jnp.float32)
+    p, e = jax.vmap(two_prod_fma)(a, a)
+    assert np.all(np.float64(p) + np.float64(e) == np.float64(a) ** 2)
+    g = jax.grad(lambda x: sum(two_prod_fma(x, x)))(jnp.float32(1.5))
+    assert float(g) == 3.0
+
+
+def test_two_prod_fma_vmap_unbatched_operand():
+    # One operand unbatched: both are batched before the primitive sees them.
+    a = jnp.asarray([1 / 3, 3.0, 7.0], jnp.float32)
+    b = a * jnp.asarray([[1.1], [0.7]], jnp.float32)
+    p, e = jax.jit(jax.vmap(two_prod_fma, in_axes=(None, 0)))(a, b)
+    assert p.shape == e.shape == b.shape
+    want = np.float64(a) * np.float64(b)
+    assert np.all(np.float64(p) + np.float64(e) == want)
+
+
+def test_two_prod_fma_keeps_checks_of_its_trace():
+    # `checks` is bound when traced, so lowering outside the block keeps it.
+    s = jax.ShapeDtypeStruct((4,), jnp.float32)
+    f = jax.jit(two_prod_fma)
+    with dwax.precision(checks="none"):
+        traced = f.trace(s, s)
+        want = traced.lower().as_text()
+    assert traced.lower().as_text() == want
+    assert f.trace(s, s).lower().as_text() != want

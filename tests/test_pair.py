@@ -17,6 +17,7 @@ from jax.experimental import pallas as pl
 
 import dwax
 from dwax import pair
+from dwax.eft import two_prod_algorithm
 from dwax.pair import Pair
 
 from .conftest import TOL, max_rel_err, random_dw, to_dec
@@ -408,9 +409,55 @@ def test_kernel_lowers_to_triton(monkeypatch):
     assert "triton" in text
 
 
+def test_kernel_interpret_fma_algorithm():
+    # The "fma" products keep double-word accuracy in a kernel (interpreted
+    # here, so with two_prod_split's error terms; series take another path).
+    p = _kernel_input()
+    with two_prod_algorithm("fma"):
+        got = Pair(*_call(p, interpret=True))
+    want = quax.quaxify(_mix_jnp)(dwax.DoubleWord(p.hi, p.lo))
+    assert max_rel_err(dwax.DoubleWord(*got), to_dec(want)) < 1e-13
+
+
+@pytest.mark.filterwarnings("ignore:The Pallas Triton backend is deprecated")
+def test_fma_lowers_to_triton_fma(monkeypatch):
+    tr = pytest.importorskip("jax.experimental.pallas.triton")
+    try:
+        from jax._src import gpu_info  # noqa: PLC0415
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(gpu_info, "get_device_kind", lambda: "NVIDIA H100")
+
+    def kern(h_ref, l_ref, oh_ref, ol_ref):
+        y = pair.mul(Pair(h_ref[...], l_ref[...]), Pair(l_ref[...], h_ref[...]))
+        z = pair.mul(
+            Pair(h_ref[0], l_ref[0]), Pair(h_ref[1], l_ref[1])
+        )  # 0-d: scalars in Triton
+        oh_ref[...], ol_ref[...] = y.hi + z.hi, y.lo + z.lo
+
+    p = _kernel_input()
+    out = (jax.ShapeDtypeStruct(p.hi.shape, p.hi.dtype),) * 2
+    call = pl.pallas_call(kern, out_shape=out, compiler_params=tr.CompilerParams())
+    with two_prod_algorithm("fma"):
+        text = (
+            jax.jit(call)
+            .trace(p.hi, p.lo)
+            .lower(lowering_platforms=("cuda",))
+            .as_text()
+        )
+    assert "fma.rn.f32" in text
+    with two_prod_algorithm("fma"):  # PTX is NVIDIA's: two_prod_split on ROCm
+        text = jax.jit(call).trace(p.hi, p.lo).lower(lowering_platforms=("rocm",))
+    assert "fma.rn" not in text.as_text()
+
+
 def test_kernel_lowers_to_mosaic_tpu():
     p = _kernel_input((8, BL))
     text = jax.jit(_call).trace(p).lower(lowering_platforms=("tpu",)).as_text()
+    assert "tpu_custom_call" in text
+    with two_prod_algorithm("fma"):  # two_prod_split there
+        text = jax.jit(_call).trace(p).lower(lowering_platforms=("tpu",)).as_text()
     assert "tpu_custom_call" in text
 
 

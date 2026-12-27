@@ -23,6 +23,7 @@ from typing import Any
 import jax.numpy as jnp
 from jax import lax
 
+from dwax._src.eft import _two_prod_fallback, two_prod_p
 from dwax._src.fence import fence_p, plain_p
 
 
@@ -55,25 +56,54 @@ def sqrt(x: Any, **_: Any) -> Any:
     return jnp.where(special, x, root)
 
 
+# TwoProduct by FMA: ``.rn`` instructions are never contracted, so ``p`` is
+# ``fl(a b)`` and ``e`` exact.
+_PTX_TWO_PROD = (
+    "{ .reg .f32 t; mul.rn.f32 $0, $2, $3; neg.f32 t, $0; fma.rn.f32 $1, $2, $3, t; }"
+)
+
+
 def _register_triton() -> None:
+    # Imported here, not at the top: private modules that a CPU-only or
+    # future JAX may lack, so a failed import just skips the rules.
     try:
         from jax._src.pallas.triton import lowering as tl  # noqa: PLC0415
+        from jaxlib.triton import dialect as tt  # noqa: PLC0415
     except ImportError:  # pragma: no cover
         return
 
-    def rule(ctx: Any, *args: Any, **_: Any) -> list[Any]:
-        return [
-            tl._ensure_ir_value(x, a)  # noqa: SLF001  # pylint: disable=protected-access
-            for x, a in zip(args, ctx.avals_in, strict=True)
-        ]
-
+    ensure: Any = getattr(tl, "_ensure_ir_value", None)
     rules: Any = getattr(tl, "triton_lowering_rules", None)
-    if not callable(getattr(tl, "_ensure_ir_value", None)):
+    if not callable(ensure) or not isinstance(rules, dict):
         return  # a private API: tolerate it moving
-    if isinstance(rules, dict):
-        rules.setdefault(lax.optimization_barrier_p, rule)
-        rules.setdefault(fence_p, rule)
-        rules.setdefault(plain_p, lambda ctx, x: rule(ctx, x)[0])
+
+    def identity(ctx: Any, *args: Any, **_: Any) -> list[Any]:
+        return [ensure(x, a) for x, a in zip(args, ctx.avals_in, strict=True)]
+
+    fallback = tl.lower_fun(_two_prod_fallback, multiple_results=True)
+
+    def two_prod(ctx: Any, a: Any, b: Any, *, checks: str) -> list[Any]:
+        # PTX, so NVIDIA only. elementwise_inline_asm (the primitive) returns
+        # one result of several, so the two-result op is built here.
+        cuda = getattr(ctx.context, "platform", None) == "cuda"
+        if not cuda or ctx.avals_in[0].dtype != jnp.float32:
+            return fallback(ctx, a, b, checks=checks)
+        a, b = identity(ctx, a, b)
+        # The inputs' own types: a 0-d value is a scalar in Triton, not a tensor.
+        op: Any = tt.elementwise_inline_asm(
+            [a.type, a.type],
+            _PTX_TWO_PROD,
+            constraints="=f,=f,f,f",
+            pure=True,
+            packed_element=1,
+            args=[a, b],
+        )
+        return list(op)
+
+    rules.setdefault(lax.optimization_barrier_p, identity)
+    rules.setdefault(fence_p, identity)
+    rules.setdefault(plain_p, lambda ctx, x: identity(ctx, x)[0])
+    rules.setdefault(two_prod_p, two_prod)
 
 
 def _register_mosaic_tpu() -> None:
@@ -87,12 +117,15 @@ def _register_mosaic_tpu() -> None:
         return list(args)
 
     tables: Any = getattr(ml, "lowering_rules", None)
+    lower_fun: Any = getattr(ml, "lower_fun", None)
     if isinstance(tables, dict):  # a private API: tolerate it moving
         for rules in tables.values():
             if isinstance(rules, dict):
                 rules.setdefault(lax.optimization_barrier_p, rule)
                 rules.setdefault(fence_p, rule)
                 rules.setdefault(plain_p, lambda _, x: x)
+                if callable(lower_fun):
+                    rules.setdefault(two_prod_p, lower_fun(_two_prod_fallback))
 
 
 def _register_mosaic_gpu() -> None:
@@ -118,6 +151,7 @@ def _register_mosaic_gpu() -> None:
             rules.setdefault(lax.floor_p, lower_fun(floor))
             rules.setdefault(lax.log1p_p, lower_fun(log1p))
             rules.setdefault(lax.sqrt_p, lower_fun(sqrt))
+            rules.setdefault(two_prod_p, lower_fun(_two_prod_fallback))
 
 
 _register_triton()
