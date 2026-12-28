@@ -122,6 +122,18 @@ shown in angle brackets, as `<mode>`.
     **Fix.** Broadcast them to one batch shape first, or use
     `pair.dot_general`.
 
+`cholesky needs square matrices, got shape <shape>.`
+:   **When.** `pair.cholesky` is given matrices that are not square.
+
+`triangular_solve got incompatible shapes <shape> and <shape>.`
+:   **When.** `pair.triangular_solve`, or `lax.linalg.triangular_solve` on a
+    `DoubleWord`, is given stacks of different sizes. `pair.triangular_solve`
+    also raises it for matrices that do not fit together, where `lax` has errors
+    of its own.
+    **Fix.** Broadcast both to one batch shape first. For a vector `b`, give
+    `pair.triangular_solve` `b[:, None]` with `left_side=True`, and `b[None, :]`
+    without it.
+
 ## Without quax or hijax
 
 `ImportError: dwax.<name> needs quax and jax.experimental.hijax, which failed to import (<error>). Use dwax.pair instead.`

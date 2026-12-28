@@ -64,6 +64,15 @@ grows like `log2(n) u²`. `dot_general` forms exact products in blocks along the
 contraction, sums each block pairwise, and accumulates the blocks in
 double-word, so memory stays bounded.
 
+Cholesky factorisation is left-looking: each step subtracts from one column of
+the matrix what the earlier columns of the factor contribute to it, takes a
+square root and divides. Triangular solves are forward or back substitution, one
+row of the solution per step. Both sum their inner products pairwise in
+double-word arithmetic, so the classical backward-error analysis (Higham 2002,
+chapters 8 and 10) holds with `u` replaced by a small multiple of `u²`. Both run
+as one `fori_loop` over a whole stack of matrices, so the compile time grows
+only slowly with their size.
+
 Special values follow IEEE semantics on `hi`: where the plain
 component-precision result is inf or NaN, it is returned with `lo = 0` (the
 error-free transformations alone would give NaN), and exact zeros keep their
@@ -110,5 +119,7 @@ accurate to about `2**-48`, exactly when it fits in 48 bits.
   basic building blocks of double-word arithmetic", ACM TOMS 44(2), 2017.
 - Y. Hida, X. S. Li, D. H. Bailey, "Library for double-double and quad-double
   arithmetic" (the QD library), 2007.
+- N. J. Higham, _Accuracy and Stability of Numerical Algorithms_, 2nd ed.,
+  SIAM, 2002.
 - J. A. C. Weideman, "Computation of the complex error function", SIAM Journal
   on Numerical Analysis 31(5), 1497–1518, 1994.

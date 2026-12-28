@@ -157,6 +157,38 @@ def test_matmul_and_dot_general(dtype):
     assert pair.matmul(v, Pair(pb.hi, pb.lo)).shape == (4,)
 
 
+def test_linalg_matches_doubleword(dtype):
+    rng = np.random.default_rng(5)
+    (a, _), (b, _) = _rand(rng, 9, dtype), _rand(rng, 9, dtype)
+    # Only the lower triangle is read, and the diagonal makes it positive definite.
+    a = Pair(a.hi.reshape(3, 3) + 8 * jnp.eye(3, dtype=dtype), a.lo.reshape(3, 3))
+    b = Pair(b.hi.reshape(3, 3), b.lo.reshape(3, 3))
+    chol = ft.partial(jax.lax.linalg.cholesky, symmetrize_input=False)
+    da, db = dwax.DoubleWord(*a), dwax.DoubleWord(*b)
+    _same(jax.jit(pair.cholesky)(a), jax.jit(quax.quaxify(chol))(da))
+    options = "left_side", "lower", "transpose_a", "unit_diagonal"
+    # No two options are on in the same cases, so mixing them up shows.
+    for on in (options[:2], options[1:3], options[3:]):
+        opts = dict.fromkeys(on, True)
+        got = jax.jit(ft.partial(pair.triangular_solve, **opts))(a, b)
+        solve = ft.partial(jax.lax.linalg.triangular_solve, **opts)
+        _same(got, jax.jit(quax.quaxify(solve))(da, db))
+
+
+def test_linalg_checks_shapes():
+    # Without the checks, some of these broadcast and give a wrong answer.
+    a, one = pair.from_float(jnp.eye(3)), pair.from_float(jnp.ones((1, 3, 3)))
+    bad = (a, (1, 3)), (a, (3,)), (a, (2, 3, 1)), (one, (3, 3)), (one, (2, 3, 1))
+    for a_, shape in bad:
+        with pytest.raises(ValueError, match="triangular_solve got"):
+            pair.triangular_solve(a_, jnp.ones(shape), left_side=True)
+    solve = jax.jit(quax.quaxify(jax.lax.linalg.triangular_solve))
+    with pytest.raises(ValueError, match="triangular_solve got"):
+        solve(dwax.DoubleWord(*one), jnp.ones((2, 1, 3)))
+    with pytest.raises(ValueError, match="square"):
+        pair.cholesky(pair.from_float(jnp.eye(3, 4)))
+
+
 def test_batched_matmul():
     rng = np.random.default_rng(4)
     a = Pair(*(jnp.asarray(rng.normal(size=(3, 4, 5)), jnp.float32) for _ in "hl"))
