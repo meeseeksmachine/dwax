@@ -20,7 +20,12 @@ There are few kinds of primitive:
 - `Sum` and `Matmul`: the reductions, where the Pallas kernels plug in.
 - `Linalg`: the `jax.lax.linalg` primitives, by the algorithms in
   `dwax._src.linalg` and JAX's own derivative rules.
+- `SolutionOf`: the identity on the solution of a linear solve, whose derivative
+  with respect to the matrix raises.
 """
+
+# One short class per primitive: long, but flat.
+# pylint: disable=too-many-lines
 
 __all__ = (
     "cast",
@@ -32,6 +37,7 @@ __all__ = (
     "one_minus_square",
     "pack",
     "reduce_sum",
+    "solution_of",
     "to_float",
     "unpack",
 )
@@ -43,6 +49,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.extend.core import Primitive
+from jax.interpreters import ad
 from quax.experimental.hijax import HiPrim, ShapedArray, instantiate_zeros
 
 from . import elementary, linalg, ops, special, transcendental
@@ -921,8 +928,9 @@ def matmul(a: DW, b: DW) -> DW:
 # ---------------------------------------------------------------------------
 # Linear algebra
 
-_LINALG: dict[Primitive, Callable[..., ops.Pair]] = {
+_LINALG: dict[Primitive, Callable[..., Any]] = {
     jax.lax.linalg.cholesky_p: linalg.cholesky,
+    jax.lax.linalg.lu_p: linalg.lu,
     jax.lax.linalg.triangular_solve_p: linalg.triangular_solve,
 }
 
@@ -931,7 +939,8 @@ class Linalg(HiPrim):
     """A `jax.lax.linalg` primitive on `DW` operands.
 
     The value comes from the algorithm in `linalg`. The derivatives are JAX's
-    own rules for the primitive, run on `DoubleWord`s through quax.
+    own rules for the primitive, run on `DoubleWord`s through quax. Integer
+    outputs (LU's pivots) are plain arrays.
     """
 
     def __init__(
@@ -940,15 +949,25 @@ class Linalg(HiPrim):
         self.in_avals = avals
         lo_avals = [jax.ShapeDtypeStruct(a.shape, a.dtype) for a in avals]
         out = jax.eval_shape(lambda *xs: prim.bind(*xs, **dict(params)), *lo_avals)
-        self.out_aval = DWTy(tuple(out.shape), jnp.dtype(out.dtype))
+        self.out_aval = jax.tree.map(
+            lambda o: (DWTy if jnp.issubdtype(o.dtype, jnp.floating) else ShapedArray)(
+                tuple(o.shape), jnp.dtype(o.dtype)
+            ),
+            out,
+        )
         self.params = {"prim": prim, "prim_params": params}
         super().__init__()
 
     def _bind(self, *xs: Any) -> Any:
         return self.prim.bind(*xs, **dict(self.prim_params))
 
-    def expand(self, *args: DW) -> DW:
-        return _dw(_LINALG[self.prim](*map(_pair, args), **dict(self.prim_params)))
+    def expand(self, *args: DW) -> Any:
+        out = _LINALG[self.prim](*map(_pair, args), **dict(self.prim_params))
+        return jax.tree.map(
+            lambda x: _dw(x) if isinstance(x, ops.Pair) else x,
+            out,
+            is_leaf=lambda x: isinstance(x, ops.Pair),
+        )
 
     def jvp(self, primals: Any, tangents: Any) -> Any:
         tangents = tuple(map(instantiate_zeros, tangents))
@@ -958,7 +977,9 @@ class Linalg(HiPrim):
         return _quaxed(lambda *xs: jax.vjp(self._bind, *xs), *args)
 
     def vjp_bwd_retval(self, f_vjp: Any, g: Any) -> Any:
-        return _quaxed(lambda f, g: f(g), f_vjp, instantiate_zeros(g))
+        # Mapped over `out_aval`, as a symbolic zero is a pytree with no leaves.
+        g = jax.tree.map(lambda _, t: instantiate_zeros(t), self.out_aval, g)
+        return _quaxed(lambda f, g: f(g), f_vjp, g)
 
     def transpose(self, out_ct: Any, *maybe_accums: Any) -> None:
         # A tangent program only solves for a tangent `b`, with `a` a value.
@@ -971,9 +992,64 @@ class Linalg(HiPrim):
         args = [
             _to_leading(a, d, axis_data.size) for a, d in zip(args, dims, strict=True)
         ]
-        return linalg_bind(self.prim, *args, **dict(self.prim_params)), DWSpec()
+        out = linalg_bind(self.prim, *args, **dict(self.prim_params))
+        dims = jax.tree.map(lambda x: DWSpec() if isinstance(x, DW) else 0, out)
+        return out, dims
 
 
-def linalg_bind(prim: Primitive, *args: DW, **params: Any) -> DW:
+def linalg_bind(prim: Primitive, *args: DW, **params: Any) -> Any:
     """Apply a `jax.lax.linalg` primitive to `DW` operands."""
     return Linalg(prim, _freeze(params), *map(_ty, args))(*args)
+
+
+class SolutionOf(HiPrim):
+    """The solution ``x`` of a linear solve, tied to the matrix it came from.
+
+    The value is ``x``, and the derivative with respect to the matrix raises.
+    Outside `quaxify`, quax keeps that derivative in a `jax.custom_jvp`, which
+    JAX drops inside another derivative: it would be zero, without an error.
+    """
+
+    def __init__(self, x_aval: Any, *matrix_avals: Any) -> None:
+        self.in_avals = (x_aval, *matrix_avals)
+        self.out_aval = x_aval
+        self.params: dict[str, Any] = {}
+        super().__init__()
+
+    def expand(self, x: Any, *matrix: Any) -> Any:
+        return x
+
+    def _check(self, nonzero: Any) -> None:
+        if any(nonzero):
+            msg = (
+                "Outside `quaxify`, dwax cannot differentiate a linear solve with "
+                "respect to its matrix, as a second derivative of `slogdet` does. "
+                "Take every derivative inside, as in `quaxify(jax.hessian(f))`."
+            )
+            raise NotImplementedError(msg)
+
+    def jvp(self, primals: Any, tangents: Any) -> Any:
+        t, *rest = tangents
+        self._check(not isinstance(r, ad.Zero) for r in rest)
+        return self(*primals), self(instantiate_zeros(t), *primals[1:])
+
+    def vjp_fwd(self, nzs_in: Any, x: Any, *matrix: Any) -> Any:
+        self._check(nzs_in[1:])
+        return self(x, *matrix), matrix
+
+    def vjp_bwd_retval(self, matrix: Any, g: Any) -> Any:
+        zeros = map(_zero_like, self.in_avals[1:])
+        return self(instantiate_zeros(g), *matrix), *zeros
+
+    def transpose(self, out_ct: Any, x: Any, *matrix: Any) -> None:
+        x.accum(self(instantiate_zeros(out_ct), *matrix))
+
+    def batch(self, axis_data: Any, args: Any, dims: Any) -> Any:
+        size = axis_data.size
+        args = [_to_leading(a, d, size) for a, d in zip(args, dims, strict=True)]
+        return solution_of(*args), DWSpec()
+
+
+def solution_of(x: Any, *matrix: Any) -> Any:
+    """Tie the solution `x` of a linear solve to its matrix; see `SolutionOf`."""
+    return SolutionOf(_ty(x), *map(_ty, matrix))(x, *matrix)

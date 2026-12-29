@@ -6,6 +6,9 @@ array operands to double-word (``lo = 0``), broadcasts scalars, binds the hijax
 primitive, and wraps the result back up. Importing this module registers them.
 """
 
+# One short rule per primitive: long, but flat.
+# pylint: disable=too-many-lines
+
 import importlib
 import itertools
 import math
@@ -31,6 +34,12 @@ from .scatter import negated, scatter_apply, scatter_combine
 # `add_any`, used for cotangent accumulation; private, so look it up softly.
 _add_any_p: Any = getattr(
     importlib.import_module("jax._src.ad_util"), "add_jaxvals_p", None
+)
+
+# quax's own rule for `lax.custom_linear_solve`; private too. Without it a solve
+# fails, which is better than losing its derivative.
+_linear_solve: Any = getattr(
+    importlib.import_module("quax._primitives"), "linear_solve_quax", None
 )
 
 Operand = DoubleWord | ArrayLike
@@ -598,6 +607,14 @@ def cholesky_dw(x: DW, /, **params: Any) -> DW:
     return prims.linalg_bind(lax.linalg.cholesky_p, x, **params)
 
 
+@quax.register(lax.linalg.lu_p, unwrap=DoubleWord)
+def lu_dw(x: DW, /, **params: Any) -> list[Any]:
+    lu, pivots, perm = prims.linalg_bind(lax.linalg.lu_p, x, **params)
+    # hijax gives the integers a tangent too, and `lu_pivots_to_permutation` has no
+    # derivative rule. The derivative of `&` is zero, so that drops the tangent.
+    return [lu, pivots & pivots, perm & perm]
+
+
 @quax.register(lax.linalg.triangular_solve_p)
 def triangular_solve_dw(a: Operand, b: Operand, /, **params: Any) -> DoubleWord | Array:
     prim = lax.linalg.triangular_solve_p
@@ -607,6 +624,23 @@ def triangular_solve_dw(a: Operand, b: Operand, /, **params: Any) -> DoubleWord 
     return DoubleWord(
         prims.linalg_bind(prim, _lift(a, dtype), _lift(b, dtype), **params)
     )
+
+
+@quax.register(lax.linear_solve_p)
+def linear_solve_dw(*args: Operand, const_lengths: Any, jaxprs: Any) -> list[Any]:
+    xs = _linear_solve(*args, const_lengths=const_lengths, jaxprs=jaxprs)
+    # The constants of `matvec`, which come first, are the matrix.
+    matrix = [
+        a.leaf if isinstance(a, DoubleWord) else a
+        for a in args[: const_lengths.matvec]
+        if isinstance(a, DoubleWord) or jnp.issubdtype(jnp.result_type(a), jnp.floating)
+    ]
+    return [
+        DoubleWord(prims.solution_of(x.leaf, *matrix))
+        if isinstance(x, DoubleWord)
+        else x
+        for x in xs
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -13,7 +13,7 @@ component dtype; [Errors and warnings](errors.md) has the message.
 | Functions   | `exp`, `exp2`, `expm1`, `log`, `log1p`, `log2`, `sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2`, `sinh`, `cosh`, `tanh`, `arcsinh`, `arccosh`, `arctanh`, `cbrt`, `lax.rsqrt`, `erf`, `erfc`, `erfinv`, `gammaln`, `digamma`, `jax.nn.sigmoid` (`lax.logistic`), `fmod`, `mod` (`%`), `//` (a few `u²`), `floor`, `ceil`, `trunc`, `round`, `rint`, `clip` (exact)                                                                               |
 | Comparisons | `<`, `<=`, `>`, `>=`, `==`, `!=` (exact)                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Reductions  | `sum` and `prod` (pairwise), `mean`, `var`, `max`, `min`, `argmax`, `argmin` (exact), `cumsum` and `cumprod` (pairwise), `cummax` and `cummin` (exact), `sort` and `argsort` (exact, ordered by both words), so `median` and `quantile`, and `dot_general`, so `@`, `jnp.dot`, `jnp.einsum`                                                                                                                                                                   |
-| Matrices    | `jnp.linalg.cholesky`, `lax.linalg.triangular_solve`, `jax.scipy.linalg.solve_triangular`, `cho_factor` and `cho_solve` ([accuracy](#linear-algebra)), `jnp.linalg.norm` (except a matrix norm that needs singular values), `jnp.cross`, `jax.scipy.linalg.block_diag`                                                                                                                                                                                        |
+| Matrices    | `jnp.linalg.cholesky`, `lax.linalg.triangular_solve`, `jax.scipy.linalg.solve_triangular`, `cho_factor` and `cho_solve`, `lax.linalg.lu`, `lu_factor` and `lu_solve`, `jnp.linalg.solve`, `inv`, `det` and `slogdet` ([accuracy](#linear-algebra)), `jnp.linalg.norm` (except a matrix norm that needs singular values), `jnp.cross`, `jax.scipy.linalg.block_diag`                                                                                           |
 | Structure   | reshape, transpose, broadcast, slicing, `pad`, `dynamic_slice`, `dynamic_update_slice`, `where`, `concatenate`, `stack`, `split`, `unstack`, `squeeze`, `flip`, `astype`, array indexing (gather, exact), `.at[].set`, and `.at[].add`, `.subtract`, `.multiply`, `.divide`, `.power`, `.max`, `.min` and `.apply` (scatter; updates to one index are combined as a pairwise tree), so `jax.ops.segment_sum`, `segment_prod`, `segment_max` and `segment_min` |
 | Transforms  | `jit`, `vmap`, `grad` and `vjp` (either order), `jvp`, `scan`, `cond`, `while_loop`, `fori_loop`, `stop_gradient`, and `checkpoint`, `jacfwd`, `jacrev`, `hessian` and `eqx.filter_jit` ([with limits](#transforms))                                                                                                                                                                                                                                          |
 
@@ -74,12 +74,13 @@ is rounded, such as 3: JAX takes the root as a power of the rounded `1/ord`.
 ### Linear algebra
 
 The matrix functions take one matrix or a stack of them. With `n` the size of
-the matrix and `u` the unit roundoff of the component dtype, the tests check
-these bounds element by element:
+the matrix (its shorter side, for LU) and `u` the unit roundoff of the component
+dtype, the tests check these bounds element by element:
 
 | Operation        | Result                             | Bound                             |
 | ---------------- | ---------------------------------- | --------------------------------- |
 | Cholesky         | `L Lᵀ = A + E`                     | `abs(E) <= 8 n u² abs(L) abs(Lᵀ)` |
+| LU               | `P A = L U + E`                    | `abs(E) <= 8 n u² abs(L) abs(U)`  |
 | Triangular solve | `T x = b + e`, for any side of `T` | `abs(e) <= 8 n u² abs(T) abs(x)`  |
 
 The error of the factor or of a solution is larger by up to the condition number
@@ -92,22 +93,35 @@ a condition number `κ`.
 - Like other results near the bottom of the range, these lose `lo` to underflow:
   for float32 components, when the entries of `A`, `b`, the factor or the
   solution, or a product of two of them, are below about `1e-24`. A pivot above
-  about `8e37` can give a solution of 0, as in JAX.
-- With float16 or bfloat16 components, `cholesky` raises a `TypeError` from JAX
-  0.12, as it does there for a plain array.
+  about `8e37` can give a solution that is 0 or wrong. Plain JAX fails there
+  too.
+- With float16 or bfloat16 components, `cholesky` and `lu` raise a `TypeError`
+  from JAX 0.12, as they do there for a plain array.
+- `solve` and `lu_factor` need their matrix as a `DoubleWord`, even when the
+  right-hand side is one: JAX factors a plain matrix in plain precision, and the
+  solution is then no better than that, without an error. Pass `DoubleWord(a)`.
+- LU picks its pivots by `hi`. They can differ from the ones JAX picks for the
+  `hi` words alone, because the updates behind them are more accurate.
+- A pivot of exactly zero gives determinant 0, and `solve` then divides by zero.
+  Rounding can leave a tiny pivot in a singular matrix instead, as in JAX: the
+  determinant is then tiny, and the solution is large and meaningless.
+- `det` of a matrix up to 3x3 does not use LU. Older JAX, such as 0.10, adds up
+  products of the entries instead, and the relative error of a 3x3 one can then
+  grow like `κ²` instead of `κ`. `slogdet` uses LU from 3x3 up.
 - Derivatives are JAX's own formulas in double-word arithmetic, inside and
-  outside `quaxify`. The exception is `jax.scipy.linalg.solve`, whose
-  derivatives raise outside `quaxify`: use `cho_solve` there.
+  outside `quaxify`, with two exceptions outside it:
+  - The derivatives of `solve` and `inv`, of `jnp.linalg` and
+    `jax.scipy.linalg`, raise. Use `lu_factor` and `lu_solve`, or `cho_solve`.
+  - Those of `slogdet` raise for 1x1 and 2x2 matrices, and from the second
+    derivative on for larger ones. Take them inside `quaxify`.
 - The loop takes one column or row at a time, not in blocks as LAPACK does, so
   these are meant for small and medium matrices.
 
 ### Not yet supported
 
-- In `jnp.linalg` and `jax.scipy.linalg`, among others: `solve`, `inv`, `lu`,
-  `qr`, `eigh`, `eig`, `svd`, `lstsq`, `pinv`, `expm`, `det` of a matrix larger
-  than 3 by 3, `slogdet` of one larger than 2 by 2, and the matrix norms with
-  `ord=2`, `ord=-2` and `ord="nuc"`. For a symmetric positive definite matrix,
-  `jax.scipy.linalg.solve` does run with `assume_a="pos"`.
+- In `jnp.linalg` and `jax.scipy.linalg`, among others: `qr`, `eigh`, `eig`,
+  `svd`, `lstsq`, `pinv`, `expm`, and the matrix norms with `ord=2`, `ord=-2`
+  and `ord="nuc"`.
 - Other special functions: the Bessel functions, `betainc`, `gammainc` and so
   on. Each needs its own double-word algorithm. `jax.scipy.special.gamma` and
   `factorial` split `x` by its bits, so they raise too: for positive `x`, use
@@ -204,7 +218,7 @@ the binary ones also take plain arrays and Python numbers as one operand.
 | `jnp.where`                                        | `where`                                |
 | `jnp.sum`                                          | `sum`                                  |
 | `@`, `jnp.matmul`, `lax.dot_general`               | `matmul`, `dot_general`                |
-| `lax.linalg.cholesky`, `triangular_solve`          | `cholesky`, `triangular_solve`         |
+| `lax.linalg.cholesky`, `lu`, `triangular_solve`    | `cholesky`, `lu`, `triangular_solve`   |
 | `DoubleWord.from_numpy`, `.to_numpy()`             | `from_float`, `to_numpy`               |
 
 Structural operations (reshape, slicing, `concatenate`, ...) have no `dwax.pair`
